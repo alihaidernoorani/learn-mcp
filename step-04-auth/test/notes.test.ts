@@ -1,8 +1,20 @@
 import { env, exports } from "cloudflare:workers";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
+import { signIn } from "./sign-in";
 
-// These tests run in the real Workers runtime with a local, in-memory copy of
-// the NOTES KV namespace, so they never touch your Cloudflare account.
+// These tests run in the real Workers runtime with local, in-memory copies of
+// the NOTES KV namespace and the AUTH_DB database, so they never touch your
+// Cloudflare account.
+
+// /mcp needs a token now, so one test user signs in (OAuth, as Claude would)
+// before the tests run, and every request below carries that token.
+let token = "";
+let keyPrefix = ""; // this user's own KV prefix: org:<orgId>:user:<userId>:note:
+beforeAll(async () => {
+  const me = await signIn();
+  token = me.token;
+  keyPrefix = `org:${me.orgId}:user:${me.userId}:note:`;
+}, 30_000);
 
 const PROTOCOL_VERSION = "2026-07-28";
 
@@ -30,6 +42,7 @@ async function rpc(id: number, method: string, params: Record<string, unknown>, 
       // In a test the request never crosses a network, so nothing fills in
       // Host. The handler rejects a missing Host (DNS-rebinding protection).
       Host: "localhost",
+      Authorization: `Bearer ${token}`,
       "Content-Type": "application/json",
       // Streamable HTTP clients must accept both plain JSON and an SSE stream.
       Accept: "application/json, text/event-stream",
@@ -206,7 +219,7 @@ describe("notes tools", () => {
   it("turns a storage failure into a retryable error instead of crashing", async () => {
     // Plant a note that can't be read (not JSON) straight into the local KV.
     const broken = "0b0b0b0b-1111-4222-8333-444455556666";
-    await env.NOTES.put(`note:${broken}`, "this is not JSON");
+    await env.NOTES.put(`${keyPrefix}${broken}`, "this is not JSON");
 
     const r = await callTool(1, "get_note", { id: broken });
     expect(r.result.isError).toBe(true);
@@ -263,6 +276,7 @@ describe("notes as resources", () => {
       method: "POST",
       headers: {
         Host: "localhost",
+        Authorization: `Bearer ${token}`,
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
         "MCP-Protocol-Version": PROTOCOL_VERSION,

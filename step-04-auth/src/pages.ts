@@ -91,12 +91,18 @@ export function consentPage() {
     `<h1>Allow access?</h1>
      <p><b id="client">An app</b> wants to use your Stockroom notes, as you, for your company.</p>
      <p class="muted">Permissions asked for: <span id="scopes"></span></p>
+     <p class="muted">If you allow, you'll be sent back to <b id="return-to">the app</b>. Only allow if that's the app you're connecting.</p>
      <button id="allow">Allow</button> <button id="deny">Deny</button>
      <p class="error" id="error"></p>`,
     `
     const params = new URLSearchParams(location.search);
     document.getElementById("client").textContent = params.get("client_id") || "An app";
     document.getElementById("scopes").textContent = (params.get("scope") || "").split(" ").join(", ");
+    // Where the app gets sent after you answer. An app that registered itself
+    // can call itself anything, but it can't hide this address: Better Auth
+    // only sends you back to an address the app registered, and checks the
+    // signed request, so this is where the code really goes.
+    try { document.getElementById("return-to").textContent = new URL(params.get("redirect_uri")).host; } catch {}
     async function answer(accept) {
       try { go(await post("/oauth2/consent", { accept })); }
       catch (err) { document.getElementById("error").textContent = err.message; }

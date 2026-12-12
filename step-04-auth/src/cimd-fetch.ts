@@ -21,7 +21,9 @@ const TIMEOUT_MS = 5_000;
 function checkUrl(url: URL) {
   if (url.protocol !== "https:") throw new Error("Client metadata must be fetched over https.");
   if (url.username || url.password) throw new Error("Client metadata URLs can't carry credentials.");
-  const host = url.hostname.toLowerCase();
+  // A trailing dot ("localhost.", "printer.local.") names the same host, so
+  // drop it before the checks below.
+  const host = url.hostname.toLowerCase().replace(/\.+$/, "");
   const isIpV4 = /^\d{1,3}(\.\d{1,3}){3}$/.test(host);
   const isIpV6 = host.startsWith("[");
   if (isIpV4 || isIpV6) throw new Error("Client metadata URLs must use a host name, not an IP address.");

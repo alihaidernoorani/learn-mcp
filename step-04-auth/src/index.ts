@@ -1,16 +1,22 @@
 import { env } from "cloudflare:workers";
-import { McpServer, ProtocolError, ProtocolErrorCode, ResourceNotFoundError, ResourceTemplate } from "@modelcontextprotocol/server";
+import { type McpRequestContext, McpServer, ProtocolError, ProtocolErrorCode, ResourceNotFoundError, ResourceTemplate } from "@modelcontextprotocol/server";
 import { createMcpHandler } from "agents/mcp/server";
 import { z } from "zod";
 import { auth } from "./auth";
 import { consentPage, signInPage } from "./pages";
+import { type Caller, callerFrom } from "./caller";
+import { protectMcp } from "./mcp-guard";
 
 // Notes live in Workers KV (the NOTES binding), never in this Worker's memory.
 // Cloudflare runs many copies of the Worker and can restart any of them, so a
 // note kept in a variable would be missing from the copy that answers the next
 // call. Every copy reads the same KV namespace.
 //
-// Each note is stored under the key "note:<id>". Its title, category and
+// Each note is stored under the key "org:<orgId>:user:<userId>:note:<id>":
+// the company and user come from the verified token (see mcp-guard.ts), never
+// from a tool argument. Every read, write and list uses only the caller's own
+// prefix, so one user can't reach another user's notes, even with the right
+// note id: the key they would build is a different key. Its title, category and
 // creation time are also kept in the key's metadata, so list_notes can show a
 // list without reading every note's body.
 //
@@ -28,7 +34,8 @@ import { consentPage, signInPage } from "./pages";
 // but chosen differently: the model decides when to call a tool, while the
 // app or the user decides which resources to attach to the chat.
 
-const KEY_PREFIX = "note:";
+// The start of every key that belongs to this caller.
+const notePrefix = (c: Caller) => `org:${c.orgId}:user:${c.userId}:note:`;
 const CATEGORIES = ["general", "customer", "order", "todo"] as const;
 const CATEGORY_ERROR = `category must be one of: ${CATEGORIES.join(", ")}.`;
 
@@ -103,8 +110,98 @@ function notifyNotesChanged() {
 
 // The factory builds a brand-new McpServer, with its tools, for every request.
 // Nothing about a request is ever kept in module scope.
-function createServer(): McpServer {
+//
+// The handler passes it the request's verified AuthInfo, so the tools below
+// can use `caller`: the user, their company and their current role.
+function createServer({ authInfo }: McpRequestContext): McpServer {
+  const caller = callerFrom(authInfo);
+  // Every note key this request may touch starts with this.
+  const KEY_PREFIX = notePrefix(caller);
   const server = new McpServer({ name: "learn-mcp-step-04", version: "0.1.0" });
+
+  server.registerTool(
+    "who_am_i",
+    {
+      title: "Who am I?",
+      description:
+        "Shows who is signed in to the notes server: their user id, the company they connected for, and their role there (admin or member).",
+      inputSchema: z.object({}),
+      outputSchema: z.object({
+        userId: z.string().describe("The signed-in user's id."),
+        orgId: z.string().describe("The company this connection is for."),
+        role: z.enum(["admin", "member"]).describe("The user's current role in that company."),
+      }),
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    () => ({
+      structuredContent: { ...caller },
+      content: [
+        {
+          type: "text",
+          text: `Signed in as user ${caller.userId}, for company ${caller.orgId}, with the role "${caller.role}".`,
+        },
+      ],
+    }),
+  );
+
+  server.registerTool(
+    "list_company_members",
+    {
+      title: "List company members",
+      description:
+        "Lists the people in your company with their email and role. Only company admins may use this; for members it returns a permission error.",
+      inputSchema: z.object({}),
+      outputSchema: z.object({
+        members: z.array(
+          z.object({
+            userId: z.string().describe("The member's user id."),
+            name: z.string().describe("The member's name."),
+            email: z.string().describe("The member's email address."),
+            role: z.string().describe("Their role in the company: admin or member."),
+            joinedAt: z.string().describe("When they joined the company."),
+          }),
+        ),
+      }),
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async () => {
+      // The role check runs on the server, on every call. Hiding the tool from
+      // members wouldn't be enough: anyone who knows its name could still
+      // call it. caller.role was read from D1 for this very request.
+      if (caller.role !== "admin") {
+        return toolError(
+          'Forbidden (403): list_company_members is only for company admins, and your role here is "member". Ask an admin of your company if you need the member list.',
+        );
+      }
+      return withStorage("list_company_members", async () => {
+        // Only the caller's own company (from the token), never one the model names.
+        const { results } = await env.AUTH_DB.prepare(
+          `SELECT u.id AS userId, u.name AS name, u.email AS email, m.role AS role, m.createdAt AS joinedAt
+             FROM member m JOIN user u ON u.id = m.userId
+            WHERE m.organizationId = ?
+            ORDER BY m.createdAt`,
+        )
+          .bind(caller.orgId)
+          .all<{ userId: string; name: string; email: string; role: string; joinedAt: string | number }>();
+        const members = results.map((m) => ({
+          ...m,
+          joinedAt: new Date(typeof m.joinedAt === "number" ? m.joinedAt : String(m.joinedAt)).toISOString(),
+        }));
+        return {
+          structuredContent: { members },
+          content: [
+            {
+              type: "text" as const,
+              text: [
+                `Your company has ${members.length} member${members.length === 1 ? "" : "s"}:`,
+                ...members.map((m) => `- ${m.name} <${m.email}> (${m.role}), id ${m.userId}`),
+              ].join("\n"),
+            },
+          ],
+        };
+      });
+    },
+  );
 
   server.registerTool(
     "create_note",
@@ -436,11 +533,15 @@ function createServer(): McpServer {
 // request data. It answers requests at /mcp (its default route).
 const handler = createMcpHandler(createServer);
 
+// /mcp behind sign-in: the guard checks the token, finds the caller, and only
+// then hands the request to the MCP handler with the caller attached.
+const protectedMcp = protectMcp((request, authInfo) => handler.fetch(request, { authInfo }));
+
 export default {
   fetch(request, env, ctx): Response | Promise<Response> {
     const { pathname } = new URL(request.url);
     if (pathname === "/mcp") {
-      return handler(request, env, ctx);
+      return protectedMcp(request);
     }
     // Better Auth: sign-in, sign-up, the OAuth endpoints (/api/auth/oauth2/*),
     // client registration, the signing keys (/api/auth/jwks), and the
