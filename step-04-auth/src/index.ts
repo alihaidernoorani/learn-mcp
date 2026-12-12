@@ -2,6 +2,8 @@ import { env } from "cloudflare:workers";
 import { McpServer, ProtocolError, ProtocolErrorCode, ResourceNotFoundError, ResourceTemplate } from "@modelcontextprotocol/server";
 import { createMcpHandler } from "agents/mcp/server";
 import { z } from "zod";
+import { auth } from "./auth";
+import { consentPage, signInPage } from "./pages";
 
 // Notes live in Workers KV (the NOTES binding), never in this Worker's memory.
 // Cloudflare runs many copies of the Worker and can restart any of them, so a
@@ -435,11 +437,20 @@ function createServer(): McpServer {
 const handler = createMcpHandler(createServer);
 
 export default {
-  fetch(request, env, ctx) {
+  fetch(request, env, ctx): Response | Promise<Response> {
     const { pathname } = new URL(request.url);
     if (pathname === "/mcp") {
       return handler(request, env, ctx);
     }
+    // Better Auth: sign-in, sign-up, the OAuth endpoints (/api/auth/oauth2/*),
+    // client registration, the signing keys (/api/auth/jwks), and the
+    // discovery documents MCP clients look for under /.well-known/.
+    if (pathname.startsWith("/api/auth/") || pathname.startsWith("/.well-known/")) {
+      return auth.handler(request);
+    }
+    // The pages the OAuth flow sends people to.
+    if (pathname === "/sign-in" && request.method === "GET") return signInPage();
+    if (pathname === "/consent" && request.method === "GET") return consentPage();
     return new Response("Not found. The MCP endpoint is /mcp.", { status: 404 });
   },
 } satisfies ExportedHandler<Env>;

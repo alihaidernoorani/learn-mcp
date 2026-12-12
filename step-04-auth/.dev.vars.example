@@ -1,0 +1,4 @@
+# Copy this file to .dev.vars for `npm run dev` and the tests.
+# .dev.vars is git-ignored: never commit the real value.
+# Make a value with: npx auth secret
+BETTER_AUTH_SECRET=replace-with-a-long-random-value
