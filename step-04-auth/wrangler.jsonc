@@ -1,0 +1,18 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "learn-mcp-step-04",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-12-12",
+	"observability": {
+		"enabled": true
+	},
+	// The notes live in this KV namespace, learn-mcp-step-04-notes, created with:
+	//   npx wrangler kv namespace create learn-mcp-step-04-notes
+	// The code reads it as env.NOTES, so the binding name must stay "NOTES".
+	"kv_namespaces": [
+		{
+			"binding": "NOTES",
+			"id": "4419d8752d134cbdaa1fcbf8c5be1412"
+		}
+	]
+}
